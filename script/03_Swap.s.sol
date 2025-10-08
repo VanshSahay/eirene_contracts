@@ -4,8 +4,13 @@ pragma solidity ^0.8.26;
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 
 import {BaseScript} from "./base/BaseScript.sol";
+import {BlockManager} from "../src/BlockManager.sol";
+import {console2} from "forge-std/console2.sol";
 
 contract SwapScript is BaseScript {
+    // Optionally set these via env or update `BaseScript.hookContract`
+    BlockManager public blockManager = BlockManager(vm.envOr("EIRENE_BLOCK_MANAGER", address(0)));
+
     function run() external {
         PoolKey memory poolKey = PoolKey({
             currency0: currency0,
@@ -29,9 +34,15 @@ contract SwapScript is BaseScript {
             zeroForOne: true,
             poolKey: poolKey,
             hookData: hookData,
-            receiver: address(this),
+            receiver: deployerAddress,
             deadline: block.timestamp + 30
         });
+
+        // If `EIRENE_BLOCK_MANAGER` is provided, log CNV to observe growth and watch for BlockCandidate in tx logs
+        if (address(blockManager) != address(0)) {
+            uint256 cnv = blockManager.cumulativeNormalizedVolume();
+            console2.log("CNV:", cnv);
+        }
 
         vm.stopBroadcast();
     }

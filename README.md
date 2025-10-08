@@ -1,167 +1,162 @@
-# Uniswap v4 Hook Template
+# Eirene: Volume-Based Ledger with Atomic MEV Finalization
 
-**A template for writing Uniswap v4 Hooks 🦄**
+## TL;DR
 
-### Get Started
+Eirene is a logical, verifiable ledger whose height advances when cumulative on-chain trading volume crosses predefined thresholds. Trades captured by Uniswap v4 hooks are batched into volume blocks. Permissionless relayers finalize blocks after atomically capturing and depositing realized MEV into an on-chain MEV Treasury. MEV flows primarily to LPs (and optionally traders); relayers earn predictable fees and post bonds to deter fraud. This converts dispersed MEV into transparent, redistributable protocol revenue and reduces sandwiching/private-mempool capture.
 
-This template provides a starting point for writing Uniswap v4 Hooks, including a simple example and preconfigured test environment. Start by creating a new repository using the "Use this template" button at the top right of this page. Alternatively you can also click this link:
+## Motivation
 
-[![Use this Template](https://img.shields.io/badge/Use%20this%20Template-101010?style=for-the-badge&logo=github)](https://github.com/uniswapfoundation/v4-template/generate)
+- **Problem**: MEV is largely captured by private actors (sandwiching, frontrunning), leaking value from LPs/traders.
+- **Observation**: Most MEV stems from on-chain swaps; coordinating around realized volume enables capture and redistribution.
+- **Goal**: A permissionless system that (1) realizes swap MEV on-chain to a treasury, (2) redistributes to LPs (and optionally traders), and (3) improves trader protection from reordering attacks.
 
-1. The example hook [Counter.sol](src/Counter.sol) demonstrates the `beforeSwap()` and `afterSwap()` hooks
-2. The test template [Counter.t.sol](test/Counter.t.sol) preconfigures the v4 pool manager, test tokens, and test liquidity.
+## Core Idea
 
-<details>
-<summary>Updating to v4-template:latest</summary>
+- **VPB (Volume Per Block)**: normalized trading volume per logical “volume block”.
+- Each swap via a Uniswap v4 hook contributes to **CNV (Cumulative Normalized Volume)**.
+- When `CNV ≥ (height + 1) * VPB`, a `BlockCandidate` is emitted.
+- A permissionless relayer atomically captures MEV, transfers profit to the treasury, and calls `finalizeBlock(merkleRoot, cid, cnvSnapshot, mevRealized)`.
+- On-chain stores compact headers; full batch data lives off-chain (IPFS/Arweave) via `cid`.
 
-This template is actively maintained -- you can update the v4 dependencies, scripts, and helpers:
+## What It Solves
+
+- **MEV → Protocol revenue**: capture in canonical finalization; route to treasury for LP/trader benefit.
+- **Reduce sandwich/private mempools**: atomic settlement and internal netting shrink exploitable windows.
+- **Canonical trade tape**: Merkle-rooted batches enable verifiable inclusion proofs.
+- **Economic time**: chain height reflects real activity (volume), not wall clock.
+- **New primitives**: volume-based derivatives/expiries; MEV-linked LP rewards.
+
+## Architecture
+
+- **Hook (`src/EireneHook.sol`)**: after each swap, emits `TradeLogged` and calls `BlockManager.recordTrade(poolId, normalizedVolume, payloadCid)`.
+- **BlockManager (`src/BlockManager.sol`)**:
+  - Tracks `cumulativeNormalizedVolume`, `volumePerBlock`, `height`, `lastHeaderHash`.
+  - Emits `BlockCandidate(nextHeight, cnv)` when thresholds cross.
+  - `finalizeBlock(...)` forwards ETH to the treasury atomically and stores a compact `Header`.
+- **MEVTreasury (`src/MEVTreasury.sol`)**: receives ETH via `receive()`/`deposit()`, emits `Deposited`, exposes `balance()` for distribution.
+
+Events and header:
+- `TradeLogged(bytes32 poolId, uint256 tradeSeq, address trader, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 normalizedVolume, bytes32 payloadCid)`
+- `TradeRecorded(bytes32 poolId, uint256 normalizedVolume, bytes32 payloadCid, uint256 newCnv)`
+- `BlockCandidate(uint256 nextHeight, uint256 cnv)`
+- `BlockFinalized(uint256 height, bytes32 headerHash, bytes32 merkleRoot, uint256 cnv, address relayer, uint256 mevRealized)`
+- `Header { uint256 height; bytes32 prevHash; bytes32 merkleRoot; uint256 cnv; uint256 timestamp; address relayer; bytes32 cid; uint256 mevRealized; }`
+
+## MEV Capture
+
+- Recommended: **atomic capture**. The relayer executes arb/settlement and calls `finalizeBlock()` in the same transaction, sending ETH to the treasury. No reliance on off-chain reporting; funds are in-tx and safe from frontrunning.
+
+## Incentives & Parameters (example, tunable)
+
+- **VPB**: target ~500–2000 trades per block.
+- **Relayer fee**: gas reimbursement + 5% of `mevRealized`.
+- **MEV allocation**: 90% LP pool, 5% relayer fee, 5% protocol reserve.
+- **Relayer bond**: 10–100× expected payout.
+- **Min trade volume**: ≥ 0.01 VPB to prevent dust spam.
+
+## Security Considerations
+
+- **Wash/spam**: minTradeVolume, TWAP normalization, cyclic self-trade filters, fee economics.
+- **Relayer fraud**: atomic transfer and merkle inclusion; bonding and slashing extensions.
+- **Frontrunning**: profit is transferred before/simultaneous with finalization.
+- **Oracle manipulation**: use TWAP from pool reserves over windows.
+- **Omission**: challenge windows and proofs enable detection and slashing (future work).
+
+## Repo Layout
+
+- Contracts: `src/MEVTreasury.sol`, `src/BlockManager.sol`, `src/EireneHook.sol`, `src/MockToken.sol`
+- Scripts:
+  - `script/00_DeployEirene.s.sol` (deploy treasury + manager + hook; env: `EIRENE_VPB`, `EIRENE_MIN_TRADE`)
+  - `script/00_DeployTokens.s.sol` (deploy demo ERC20s)
+  - `script/01_CreatePoolAndAddLiquidity.s.sol` (init pool + add liquidity)
+  - `script/03_Swap.s.sol` (perform swap; logs CNV if `EIRENE_BLOCK_MANAGER` set)
+- Tests: `test/BlockManager.t.sol`, `test/EireneHook.t.sol`
+- Flow doc: `README_EIRENE_FLOW.md`
+
+## Quickstart
+
+Install and test:
 
 ```bash
-git remote add template https://github.com/uniswapfoundation/v4-template
-git fetch template
-git merge template/main <BRANCH> --allow-unrelated-histories
-```
-
-</details>
-
-### Requirements
-
-This template is designed to work with Foundry (stable). If you are using Foundry Nightly, you may encounter compatibility issues. You can update your Foundry installation to the latest stable version by running:
-
-```
-foundryup
-```
-
-To set up the project, run the following commands in your terminal to install dependencies and run the tests:
-
-```
 forge install
+forge build
 forge test
 ```
 
-### Local Development
-
-Other than writing unit tests (recommended!), you can only deploy & test hooks on [anvil](https://book.getfoundry.sh/anvil/) locally. Scripts are available in the `script/` directory, which can be used to deploy hooks, create pools, provide liquidity and swap tokens. The scripts support both local `anvil` environment as well as running them directly on a production network.
-
-### Executing locally with using **Anvil**:
-
-1. Start Anvil (or fork a specific chain using anvil):
+### Deploy core (example: Unichain Sepolia)
 
 ```bash
-anvil
+export RPC=https://unichain-sepolia.drpc.org
+export PK=<PRIVATE_KEY>
+
+# Optional params
+export EIRENE_VPB=1000000000000000000       # 1e18
+export EIRENE_MIN_TRADE=1000000000000000    # 1e15
+
+forge script script/00_DeployEirene.s.sol:DeployEireneScript \
+  --rpc-url $RPC --private-key $PK --broadcast
 ```
 
-or
+Output artifacts include deployed addresses for `MEVTreasury`, `BlockManager`, and `EireneHook` in `broadcast/.../run-latest.json`.
+
+### Demo tokens (optional)
 
 ```bash
-anvil --fork-url <YOUR_RPC_URL>
+forge script script/00_DeployTokens.s.sol:DeployTokens \
+  --rpc-url $RPC --private-key $PK --broadcast
 ```
 
-2. Execute scripts:
+Set env for scripts:
 
 ```bash
-forge script script/00_DeployHook.s.sol \
-    --rpc-url http://localhost:8545 \
-    --private-key 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d \
-    --broadcast
+export EIRENE_TOKEN0=<Token0>
+export EIRENE_TOKEN1=<Token1>
+export EIRENE_HOOK_ADDRESS=<EireneHook>
+export EIRENE_BLOCK_MANAGER=<BlockManager>
 ```
 
-### Using **RPC URLs** (actual transactions):
-
-:::info
-It is best to not store your private key even in .env or enter it directly in the command line. Instead use the `--account` flag to select your private key from your keystore.
-:::
-
-### Follow these steps if you have not stored your private key in the keystore:
-
-<details>
-
-1. Add your private key to the keystore:
+### Create pool and add liquidity
 
 ```bash
-cast wallet import <SET_A_NAME_FOR_KEY> --interactive
+forge script script/01_CreatePoolAndAddLiquidity.s.sol:CreatePoolAndAddLiquidityScript \
+  --rpc-url $RPC --private-key $PK --broadcast
 ```
 
-2. You will prompted to enter your private key and set a password, fill and press enter:
-
-```
-Enter private key: <YOUR_PRIVATE_KEY>
-Enter keystore password: <SET_NEW_PASSWORD>
-```
-
-You should see this:
-
-```
-`<YOUR_WALLET_PRIVATE_KEY_NAME>` keystore was saved successfully. Address: <YOUR_WALLET_ADDRESS>
-```
-
-::: warning
-Use ```history -c``` to clear your command history.
-:::
-
-</details>
-
-1. Execute scripts:
+### Swap (grows CNV)
 
 ```bash
-forge script script/00_DeployHook.s.sol \
-    --rpc-url <YOUR_RPC_URL> \
-    --account <YOUR_WALLET_PRIVATE_KEY_NAME> \
-    --sender <YOUR_WALLET_ADDRESS> \
-    --broadcast
+forge script script/03_Swap.s.sol:SwapScript \
+  --rpc-url $RPC --private-key $PK --broadcast
 ```
 
-You will prompted to enter your wallet password, fill and press enter:
+### Finalize a block (relayer path)
 
-```
-Enter keystore password: <YOUR_PASSWORD>
-```
-
-### Key Modifications to note:
-
-1. Update the `token0` and `token1` addresses in the `BaseScript.sol` file to match the tokens you want to use in the network of your choice for sepolia and mainnet deployments.
-2. Update the `token0Amount` and `token1Amount` in the `CreatePoolAndAddLiquidity.s.sol` file to match the amount of tokens you want to provide liquidity with.
-3. Update the `token0Amount` and `token1Amount` in the `AddLiquidity.s.sol` file to match the amount of tokens you want to provide liquidity with.
-4. Update the `amountIn` and `amountOutMin` in the `Swap.s.sol` file to match the amount of tokens you want to swap.
-
-
-### Troubleshooting
-
-<details>
-
-#### Permission Denied
-
-When installing dependencies with `forge install`, Github may throw a `Permission Denied` error
-
-Typically caused by missing Github SSH keys, and can be resolved by following the steps [here](https://docs.github.com/en/github/authenticating-to-github/connecting-to-github-with-ssh)
-
-Or [adding the keys to your ssh-agent](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/generating-a-new-ssh-key-and-adding-it-to-the-ssh-agent#adding-your-ssh-key-to-the-ssh-agent), if you have already uploaded SSH keys
-
-#### Anvil fork test failures
-
-Some versions of Foundry may limit contract code size to ~25kb, which could prevent local tests to fail. You can resolve this by setting the `code-size-limit` flag
-
-```
-anvil --code-size-limit 40000
+```bash
+cast send <BlockManager> \
+  "finalizeBlock(bytes32,bytes32,uint256,uint256)" \
+  <merkleRoot> <cid> <cnvSnapshot> <mevWei> \
+  --value <mevWei> --rpc-url $RPC --private-key $PK
 ```
 
-#### Hook deployment failures
+Verify state:
 
-Hook deployment failures are caused by incorrect flags or incorrect salt mining
+```bash
+cast call <BlockManager> "cumulativeNormalizedVolume()(uint256)" --rpc-url $RPC
+cast call <BlockManager> "height()(uint256)" --rpc-url $RPC
+cast call <MEVTreasury> "balance()(uint256)" --rpc-url $RPC
+```
 
-1. Verify the flags are in agreement:
-   - `getHookCalls()` returns the correct flags
-   - `flags` provided to `HookMiner.find(...)`
-2. Verify salt mining is correct:
-   - In **forge test**: the _deployer_ for: `new Hook{salt: salt}(...)` and `HookMiner.find(deployer, ...)` are the same. This will be `address(this)`. If using `vm.prank`, the deployer will be the pranking address
-   - In **forge script**: the deployer must be the CREATE2 Proxy: `0x4e59b44847b379578588920cA78FbF26c0B4956C`
-     - If anvil does not have the CREATE2 deployer, your foundry may be out of date. You can update it with `foundryup`
+## Roadmap
 
-</details>
+1) MVP on single high-volume pool to simplify normalization.
+2) Harden normalization (TWAP/decimals), add spam defenses.
+3) Add relayer bonds, challenge windows, and slashing.
+4) Distribution scripts for LPs/traders per governance policy.
+5) Expanded testing/adversarial scenarios.
 
-### Additional Resources
+## Deployed (example)
 
-- [Uniswap v4 docs](https://docs.uniswap.org/contracts/v4/overview)
-- [v4-periphery](https://github.com/uniswap/v4-periphery)
-- [v4-core](https://github.com/uniswap/v4-core)
-- [v4-by-example](https://v4-by-example.org)
+- MEVTreasury: `0x1163f08adb28761910f54e386ec2fe1ca2a9d447`
+- BlockManager: `0x1c293679e33a23a0a423b3e5d7948ac06cef1612`
+- EireneHook: `0x741810d385ae8bfc93fa42614bc56d9ce6ca80c0`
+- Demo tokens: `Token0=0x5f206f5a3c9e21698879d9226bcce790f62d7cf8`, `Token1=0x39da16b86f15d35839434c496d7ca6669e132973`
